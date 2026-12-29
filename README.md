@@ -10,4 +10,11 @@ The `.vpk` has your songs in it, so don't upload it unless you have the rights t
 
 If a Deadlock patch breaks the mod, look for a newer version of the page and pick your songs again.
 
-`index.html` is made by a script, so don't edit it by hand. It contains a few small Deadlock files that the mod changes, which belong to Valve. The mp3 encoder is LAME 3.100 (LGPL). `lame/` has its license, and the script that builds it from source. Not affiliated with Valve.
+`index.html` is made by a script, so don't edit it by hand. Not affiliated with Valve.
+
+## License
+
+MIT, see `LICENSE`, except for two things inside `index.html`:
+
+- A few small Deadlock files that the mod changes. Those belong to Valve.
+- The mp3 encoder, LAME 3.100 (LGPL). `lame/` has its license, and the script that builds it from source.
