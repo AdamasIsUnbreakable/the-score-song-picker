@@ -36,9 +36,12 @@ summary::before { content: "▸"; color: var(--accent); }
 .cue p { margin: 0; font-size: 14px; color: var(--soft); }
 .pick { display: flex; align-items: center; justify-content: center; min-height: 64px; flex: 1; border: 1.5px dashed var(--rule); color: var(--accent); font-weight: 600; cursor: pointer; }
 .pick:hover { border-color: var(--accent); }
-.pick input { position: absolute; opacity: 0; width: 1px; height: 1px; }
-.pick:focus-within, button:focus-visible, input:focus-visible, a:focus-visible, summary:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
-.cue .problem { color: var(--mark); font-weight: 600; margin: 8px 0; }
+.pick input, .button input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.pick:focus-within, .button:focus-within, button:focus-visible, input:focus-visible, a:focus-visible, summary:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.cue .problem { margin: 8px 0; }
+.cue .problem, #lost { color: var(--mark); font-weight: 600; }
+#picks { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 14px; }
+#picks p { margin: 0; }
 .line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: 14px; }
 .line + .line { margin-top: 10px; }
 .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; }
@@ -52,8 +55,8 @@ summary::before { content: "▸"; color: var(--accent); }
 .wave .now { border-color: var(--accent); }
 .wave .now::after { content: none; }
 input.t { font: inherit; width: 5.5em; padding: 3px 6px; border: 1px solid var(--rule); background: var(--field); color: inherit; font-variant-numeric: tabular-nums; }
-button { font: inherit; padding: 4px 12px; border: 1px solid var(--soft); background: transparent; color: inherit; cursor: pointer; }
-button:hover { background: var(--ink); color: var(--pressed); }
+button, .button { font: inherit; padding: 4px 12px; border: 1px solid var(--soft); background: transparent; color: inherit; cursor: pointer; }
+button:hover, .button:hover { background: var(--ink); color: var(--pressed); }
 .play { min-width: 8em; font-weight: 600; background: var(--accent); border-color: var(--accent); color: var(--pressed); }
 .remove { border-color: transparent; color: var(--mark); }
 .vol { display: flex; align-items: center; gap: 6px; }
@@ -84,6 +87,14 @@ footer { position: sticky; bottom: 0; background: var(--sheet); border-top: 1px 
   <p>The Score is a Deadlock mod that changes the music depending on what's happening in your match. Pick your songs, save the .vpk and import it with your mod manager. You can skip any slot, play each song and change its volume. The .vpk builds itself and is rebuilt after every change. Nothing gets uploaded.</p>
 </header>
 <main>
+  <h2>Your picks</h2>
+  <p>Your browser saves your songs and settings for your next visit. Safari can delete them if you stay away for a week. To get them back or use them on another PC, open the .vpk you saved. The .vpk only has the trimmed songs, without their file names.</p>
+  <div id="picks">
+    <label class="button"><input id="open" type="file" accept=".vpk">Open a .vpk</label>
+    <button id="clear">Remove all songs</button>
+    <p id="opened" role="status"></p>
+    <p id="lost" class="problem" role="alert" hidden></p>
+  </div>
   <h2>Default songs</h2>
   <p>These play on every lane and in every jungle that doesn't have its own.</p>
   <ol id="defaults" class="cues"></ol>
@@ -268,6 +279,12 @@ function Audio(cfg) {
         // a beginning that's all but silent says nothing, so then only the loudest part counts
         return [10 ** ((Math.min(first > -70 ? want - first : Infinity, Math.min(want + cfg.swing, cfg.loudest) - loudest) + extra) / 20), cfg.peak / peak];
     }
+    // The other way round, for a song out of a finished mod: which `extra` it was made with. If its peaks are as high as they get, it couldn't become
+    // louder, and then that's what "normal" was, too
+    function extraOf(levels, kind, want) {
+        const [asked] = gains(levels, kind, want);
+        return asked > 1 && levels.peak > 0.9 * cfg.peak ? 0 : Math.round(-20 * Math.log10(asked));
+    }
     const leveled = (x, want, extra = 0) => louder(x, Math.min(...gains(levels(x), 'normal', want, extra)));
 
     // Like limited() in pause.py: all of it as loud as `want`, with only the short peaks that would be too loud turned down. Somebody's own song can have
@@ -333,7 +350,7 @@ function Audio(cfg) {
             return out;
         };
     }
-    return { cut, sounding, door, speaker, measured, levels, gains, leveled, limited, copies, Encoder };
+    return { cut, sounding, door, speaker, measured, levels, gains, extraOf, leveled, limited, copies, Encoder };
 }
 
 // Puts the mod together in the browser. picker.py has made every file of it already, with placeholders where something depends on the songs. This fills
@@ -438,7 +455,128 @@ function Pack(D) {
         files[D.script.path] = [script({ songs: picked, rounds: Object.fromEntries(D.lanes.filter(m => songs[m]).map(m => [m, songs[m].samples / D.audio.rate])), stay: stay || check, ...(check && { check }) })];
         return vpk(files);
     }
-    return { mod, md5, bytes };
+
+    /* ---------- the way back: the songs in a finished mod ---------- */
+    // An mp3 the way our encoder writes it, from its first byte to its last: how many samples it plays. Anything else is null
+    function samplesOf(mp3) {
+        const KBIT = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+        let at = 0, frames = 0;
+        for (; at < mp3.length; frames++) {
+            const kbit = KBIT[mp3[at + 2] >> 4];
+            if (mp3[at] !== 0xFF || mp3[at + 1] !== 0xFB || !kbit || mp3[at + 2] & 12) return null;             // MPEG 1 layer 3, 44100 Hz
+            at += Math.floor(144000 * kbit / D.audio.rate) + (mp3[at + 2] >> 1 & 1);
+        }
+        if (at !== mp3.length || frames < 2 || !['Xing', 'Info'].includes(String.fromCharCode(...mp3.subarray(36, 40)))) return null;
+        // the first frame is only a header. It says how much silence the encoder added on both ends
+        const samples = (frames - 1) * 1152 - (mp3[177] << 4 | mp3[178] >> 4) - ((mp3[178] & 15) << 8 | mp3[179]);
+        return samples > 0 ? samples : null;
+    }
+    // file: a vpk that somebody opens. It can come from anybody, so nothing in it is trusted: only sounds that we'd have put there are looked at, only
+    // mp3s that samplesOf() understands are used, and everything around them is made again by mod().
+    // Returns {songs: {moment: {samples, files, whole}}, stay, check}. The first one of the files is the song. whole: none of its copies are missing
+    async function open(file) {
+        const SHORTEST = 5, LONGEST = 601, BIGGEST = 1 << 25, foreign = new Error("This .vpk wasn't made on this page."), damaged = new Error('This .vpk is damaged.');          // seconds. A moment without a song has less silence than that
+        const part = async (at, size) => { if (at + size > file.size) throw damaged; return new Uint8Array(await file.slice(at, at + size).arrayBuffer()); };
+        if (file.size < 28) throw foreign;
+        const head = new Uint32Array((await part(0, 28)).buffer);
+        if (head[0] !== 0x55AA1234 || head[1] !== 2 || head[2] > 1 << 20) throw foreign;
+        const tree = await part(28, head[2]), v = new DataView(tree.buffer), entries = new Map(), utf8 = new TextDecoder();
+        // the only files that are looked at. The others aren't even remembered, because long names of many files would fill the memory
+        const ours = new Set([D.script.path, ...Object.values(D.moments).flatMap(m => m.files.map(f => `${f.path}.vsnd_c`))]), longest = Math.max(...[...ours].map(p => p.length));
+        let at = 0, all = 0;
+        const word = () => { const end = tree.indexOf(0, at); if (end < 0) throw damaged; const s = utf8.decode(tree.subarray(at, end)); at = end + 1; return s; };
+        for (let kind; kind = word();) for (let folder; folder = word();) for (let name; name = word();) {
+            if (at + 18 > tree.length) throw damaged;
+            const extra = v.getUint16(at + 4, true), size = v.getUint32(at + 12, true);
+            const path = kind.length + folder.length + name.length < longest && `${folder}/${name}.${kind}`;
+            if (ours.has(path) && !extra && v.getUint16(at + 6, true) === 0x7FFF) entries.set(path, { crc: v.getUint32(at, true), at: 28 + head[2] + v.getUint32(at + 8, true), size });
+            at += 18 + extra;
+            all += size;
+        }
+        if (all > file.size) throw damaged;                 // many files in the same place would need far more memory than the vpk has
+        async function read(path) {
+            const e = entries.get(path);
+            if (!e) return null;
+            if (e.size > BIGGEST) throw damaged;            // ten minutes of our mp3 are 24 MB
+            const raw = await part(e.at, e.size);
+            if (crc32([raw]) !== e.crc) throw damaged;
+            return raw;
+        }
+        async function sound(path) {
+            const raw = await read(`${path}.vsnd_c`);
+            if (!raw) return null;
+            if (raw.length < 4) throw damaged;
+            const mp3 = raw.slice(new DataView(raw.buffer).getUint32(0, true)), samples = samplesOf(mp3);
+            if (!samples || samples > LONGEST * D.audio.rate) throw damaged;
+            return [path, mp3, samples];
+        }
+        // only one short piece of the script is searched. Made for it, a whole one could keep the search busy for hours
+        const script = await read(D.script.path), words = script ? utf8.decode(script) : '', start = words.indexOf('PICKED = {"songs":');
+        const settings = start >= 0 && /^[^\n]*?"stay":(true|false)([^}\n]*)\}/.exec(words.slice(start, start + D.script.room + 100));
+        if (!settings) throw foreign;
+        const songs = {};
+        for (const [moment, { files: [first, ...copies] }] of Object.entries(D.moments)) {
+            const song = await sound(first.path);
+            if (!song || song[2] < SHORTEST * D.audio.rate) continue;
+            const files = [song];
+            for (const { path } of copies) { const copy = await sound(path); if (copy && copy[2] === song[2]) files.push(copy); }
+            songs[moment] = { samples: song[2], files, whole: files.length === copies.length + 1 };
+        }
+        return { songs, stay: settings[1] === 'true', check: settings[2].includes('"check":true') };
+    }
+    return { mod, open, samplesOf, md5, bytes };
+}
+
+// Keeps the picks in the browser (IndexedDB, because songs are too big for localStorage), so they're back on the next visit.
+//
+// Three lists: 'picks' {moment: what was set for its song}, 'files' {id: the file} and 'made' {id: the mp3s of the last build}. A pick and its file are
+// always written together and share an id, so two open tabs can overwrite each other's songs but never mix them up.
+// Everything here can fail (no room, a private window, blocked by the person), and the page has to work anyway.
+function Keep() {
+    const LISTS = ['picks', 'files', 'made'], TOO_LONG = 10000;         // ms. Some browsers never answer when they don't want to
+    const db = new Promise((done, failed) => {
+        const r = indexedDB.open('the-score-song-picker', 1);
+        r.onupgradeneeded = () => { for (const list of LISTS) r.result.createObjectStore(list); };
+        r.onsuccess = () => done(r.result);
+        r.onerror = () => failed(r.error);
+        setTimeout(() => failed(new Error('no answer')), TOO_LONG);
+    });
+    db.catch(() => {});                 // whoever asks for something finds out
+    // all of it is written, or nothing
+    async function run(mode, job) {
+        const t = (await db).transaction(LISTS, mode), lists = Object.fromEntries(LISTS.map(l => [l, t.objectStore(l)]));
+        return new Promise((done, failed) => {
+            const out = job(lists);
+            t.oncomplete = () => done(out);
+            t.onabort = () => failed(t.error || new Error('stopped'));
+        });
+    }
+    // the song that was kept for this moment before goes, unless it's the same one
+    const replace = ({ picks, files, made }, moment, id, then) => { picks.get(moment).onsuccess = e => { const old = e.target.result?.id; if (old && old !== id) { files.delete(old); made.delete(old); } then(old === id); }; };
+
+    return {
+        // pick: {id, ...}, without the file and what was made of it
+        save: (moment, pick, file, made) => run('readwrite', lists => replace(lists, moment, pick.id, same => {
+            lists.picks.put(pick, moment);
+            if (!same) { lists.files.put(file, pick.id); if (made) lists.made.put(made, pick.id); }
+        })),
+        saveMade: (moment, id, made) => run('readwrite', lists => { lists.picks.get(moment).onsuccess = e => { if (e.target.result?.id === id) lists.made.put(made, id); }; }),
+        drop: moment => run('readwrite', lists => replace(lists, moment, null, () => lists.picks.delete(moment))),
+        clear: () => run('readwrite', lists => { for (const l of LISTS) lists[l].clear(); }),
+        // [[moment, pick, file, made]]
+        load: () => run('readonly', ({ picks, files, made }) => {
+            const out = [];
+            picks.openCursor().onsuccess = ({ target: { result: at } }) => {
+                if (!at) return;
+                const song = [at.key, at.value];
+                out.push(song);
+                files.get(at.value.id).onsuccess = e => { song[2] = e.target.result; };
+                made.get(at.value.id).onsuccess = e => { song[3] = e.target.result; };
+                at.continue();
+            };
+            return out;
+        })
+    };
 }
 
 // The page itself: choosing songs, trying out where they start and end, and handing them to the workers. There's no build button: every change starts a new build.
@@ -470,16 +608,19 @@ function Pack(D) {
     ];
     const HERE = { lane: 'The first 8 minutes on this lane.', ruder: 'The bridge buff warning on this lane.', farm: 'Nobody is near you here.', fight: 'Fights that start here. During laning, the laning song keeps playing.' };
     const TITLES = Object.fromEntries(MOMENTS), titleOf = moment => { if (moment.endsWith('_ult')) return `Ult, ${D.heroes[moment.slice(0, -4)]}`; const area = AREAS.find(a => moment.startsWith(`${a[0]}_`)); return area ? `${area[1]}, ${TITLES[moment.slice(area[0].length + 1)].toLowerCase()}` : TITLES[moment]; };
-    const A = Audio(D.audio), pack = Pack(D), $ = (s, from = document) => from.querySelector(s), picked = {};            // moment -> {file, size, from, to, peaks, extra, row, made}
+    const A = Audio(D.audio), pack = Pack(D), $ = (s, from = document) => from.querySelector(s), store = Keep(), picked = {};            // moment -> {id, file, size, from, to, peaks, extra, row, made}. id: see keep.js
     const clock = samples => { const t = Math.round(samples / RATE * 100); return `${Math.floor(t / 6000)}:${(t % 6000 / 100).toFixed(2).padStart(5, '0')}`; };
     const readClock = s => { const m = s.trim().replace(',', '.').match(/^(?:(\d+):)?(\d+(?:\.\d+)?)$/); return m ? Math.round(((+m[1] || 0) * 60 + +m[2]) * RATE) : null; };
     const loading = new Map();          // moment -> which file is being read for it. The build waits for these
+    let restored = null;                // done when the songs of the last visit are back
     let ctx = null, playing = null, unsaved = false, link = null, check = null;          // link: the finished mod. check: makes its sound check
     let build = null, timer = 0, note = '';          // the build that's running, the wait before the next one, and how the last one went
 
+    const stayBox = () => $('[data-moment=farm] .stay input');          // the one option that isn't about a single song
     const complain = (row, text) => { const p = $('.problem', row); p.textContent = text; p.hidden = false; };
 
     /* ---------- reading a file ---------- */
+    const exact = new WeakMap();        // file -> how many samples it has, for the songs out of a vpk. Not every browser leaves out the silence that mp3 encoders add
     let last = null;                    // the song that was read last, because it's often needed again right away
     let queue = Promise.resolve();      // one file at a time, because a long one needs a lot of memory
     function read(file, signal) {
@@ -502,6 +643,11 @@ function Pack(D) {
         }
         const ears = [sound.getChannelData(0), sound.getChannelData(Math.min(1, sound.numberOfChannels - 1))];
         for (const ear of ears) for (let i = 0; i < ear.length; i++) if (!Number.isFinite(ear[i])) ear[i] = 0;          // damaged files have these, and the mp3 encoder would never finish
+        const size = exact.get(file);
+        if (size && size !== ears[0].length) {
+            const late = Math.min(1105, Math.max(0, ears[0].length - size));
+            ears.forEach((ear, i) => { ears[i] = new Float32Array(size); ears[i].set(ear.subarray(late, late + size)); });
+        }
         last = { file, ears };
         return ears;
     }
@@ -515,7 +661,21 @@ function Pack(D) {
         el.src = url;
     });
 
+    const peaksOf = ears => { const size = ears[0].length; return Array.from({ length: 900 }, (_, i) => { let most = 0; for (let j = Math.floor(i * size / 900), end = (i + 1) * size / 900; j < end; j += 7) most = Math.max(most, Math.abs(ears[0][j]), Math.abs(ears[1][j])); return most; }); };
+    const isVpk = file => /\.vpk$/i.test(file.name);
+    // s: like in `picked`, without the row
+    function put(moment, s) {
+        const row = $(`[data-moment=${moment}]`);
+        picked[moment] = { id: `${Date.now()} ${Math.random()}`, ...s, row };
+        $('.name', row).textContent = $('.name', row).title = s.file.name;
+        $('.vol input', row).value = s.extra;
+        $('.problem', row).hidden = true;
+        $('.chosen', row).hidden = false; $('.pick', row).hidden = true;
+        draw(moment);
+        showVolume(moment);
+    }
     async function choose(moment, file, row) {
+        if (isVpk(file)) return openVpk(file);
         const label = $('.pick span', row);
         $('.problem', row).hidden = true;
         label.textContent = 'Loading...';
@@ -530,28 +690,120 @@ function Pack(D) {
             if (!current()) return;
             if (!part) throw new Error("This file is silent.");
             if (part[1] - part[0] < SHORTEST * RATE) throw new Error(`This file is too short. Songs need at least ${SHORTEST} seconds.`);
-            const peaks = Array.from({ length: 900 }, (_, i) => { let most = 0; for (let j = Math.floor(i * size / 900), end = (i + 1) * size / 900; j < end; j += 7) most = Math.max(most, Math.abs(ears[0][j]), Math.abs(ears[1][j])); return most; });
             stop();
-            picked[moment] = { file, size, from: part[0], to: Math.min(part[1], part[0] + LONGEST * RATE), peaks, extra: 0, row };
-            $('.name', row).textContent = $('.name', row).title = file.name;
-            $('.vol input', row).value = 0; $('.vol output', row).textContent = 'normal';
-            $('.chosen', row).hidden = false; $('.pick', row).hidden = true;
-            draw(moment);
-            changed();
+            put(moment, { file, size, from: part[0], to: Math.min(part[1], part[0] + LONGEST * RATE), peaks: peaksOf(ears), extra: 0 });
+            changed(moment);
         } catch (e) {
             if (current()) complain(row, e.message);
         } finally { if (current()) { loading.delete(moment); label.textContent = 'Choose a song'; schedule(); refresh(); } }
     }
-    function remove(moment) {
+    function take(moment) {
         const { row } = picked[moment];
         stop();
         delete picked[moment];
         loading.delete(moment);
         $('.pick span', row).textContent = 'Choose a song'; $('.problem', row).hidden = true;
         $('.chosen', row).hidden = true; $('.pick', row).hidden = false;
-        $('.pick input', row).focus();
-        changed();
     }
+    // a file that's still being read for a moment doesn't become its song anymore
+    function forget() {
+        for (const moment of [...loading.keys()]) if (moment in D.moments) { loading.delete(moment); $(`[data-moment=${moment}] .pick span`).textContent = 'Choose a song'; }
+    }
+    function remove(moment) {
+        take(moment);
+        $(`[data-moment=${moment}] .pick input`).focus();
+        changed(moment);
+    }
+
+    /* ---------- opening a finished mod ---------- */
+    async function openVpk(file) {
+        if (loading.has('vpk')) return;
+        const say = text => { $('#opened').textContent = text; };
+        const mine = {}, current = () => loading.get('vpk') === mine;            // not if all songs were removed in the meantime
+        loading.set('vpk', mine);
+        schedule();
+        refresh();
+        say('');
+        try {
+            await restored;                     // or the songs of the last visit could end up between the ones from the vpk
+            const mod = await pack.open(file), all = Object.entries(mod.songs), songs = [];
+            if (!all.length) throw new Error('There are no songs in this .vpk.');
+            if (!current() || Object.keys(picked).length && !confirm('This replaces all the songs on this page.')) return;
+            forget();
+            const before = { ...picked };
+            for (const [moment, { samples, files, whole }] of all) {
+                say(`Opening song ${songs.length + 1} of ${all.length}...`);
+                const song = new File([files[0][1]], `${titleOf(moment)} from ${file.name}`, { type: 'audio/mpeg' }), { kind, loud } = D.moments[moment].files[0];
+                exact.set(song, samples);
+                const ears = await read(song);
+                if (!current()) return;
+                const levels = A.levels(ears), s = { file: song, size: samples, from: 0, to: samples, peaks: peaksOf(ears), levels, extra: Math.max(-9, Math.min(9, A.extraOf(levels, kind, loud))) };
+                // as long as nobody changes the song, its mp3s go into the next mod as they are
+                if (whole) s.made = { key: keyOf(moment, s), song: { samples, files } };
+                songs.push([moment, s]);
+            }
+            const old = Object.keys(before).filter(m => picked[m] === before[m]);
+            old.forEach(take);
+            stayBox().checked = mod.stay;
+            for (const [moment, s] of songs) if (!picked[moment]) put(moment, s);              // a song that you chose while this was going on stays
+            changed(...old, ...Object.keys(mod.songs));
+            say(`Opened ${all.length} ${all.length === 1 ? 'song' : 'songs'} from ${file.name}.${mod.check ? " It's a sound check, so it has no Hideout song." : ''}`);
+        } catch (e) { say(e.message); }
+        finally { if (current()) loading.delete('vpk'); schedule(); refresh(); }
+    }
+
+    /* ---------- keeping the picks for the next visit ---------- */
+    const waiting = new Set(), lost = new Set();          // moments that still have to be written, and the ones that couldn't be
+    const touched = new Set();          // moments that were changed on this visit, so what was kept for them is old
+    let writing = false, why = '';
+    async function keep(...moments) {
+        for (const m of moments) { waiting.add(m); touched.add(m); }
+        if (writing) return;
+        writing = true;
+        for (const moment of waiting) {                   // also gets the ones that are added in the meantime
+            waiting.delete(moment);
+            const s = picked[moment];
+            try {
+                if (s) await store.save(moment, { id: s.id, size: s.size, from: s.from, to: s.to, peaks: s.peaks, extra: s.extra, name: s.file.name, exact: exact.get(s.file), stay: stayBox().checked }, s.file, s.made);
+                else await store.drop(moment);
+                lost.delete(moment);
+                if (!s) for (const m of lost) waiting.add(m);           // now there may be room for them
+            } catch (e) { lost.add(moment); why = e?.name === 'QuotaExceededError' ? 'Your browser has no room left to save your songs.' : "Your browser can't save your songs."; }
+        }
+        writing = false;
+        $('#lost').hidden = !lost.size;
+        $('#lost').textContent = lost.size ? `${why} Save your .vpk before you close this page.` : '';
+    }
+    async function restore() {
+        const mine = {};
+        loading.set('kept', mine);
+        refresh();
+        try {
+            const kept = await store.load();
+            if (loading.get('kept') !== mine) return;           // all songs were removed in the meantime
+            for (const [moment, { id, size, from, to, peaks, extra, name, exact: samples, stay }, blob, made] of kept) {
+                if (!Object.hasOwn(D.moments, moment) || !blob || touched.has(moment)) continue;          // not if you were faster
+                const file = blob instanceof File ? blob : new File([blob], name);
+                if (samples) exact.set(file, samples);
+                if (moment === 'farm') stayBox().checked = stay;
+                put(moment, { id, file, size, from, to, peaks, extra, made });
+            }
+        } catch { /* nothing was kept, or the browser doesn't let us look. If it doesn't let us write either, keep() says so */ }
+        loading.delete('kept');
+        if (Object.keys(picked).length) changed();
+        else refresh();
+    }
+    $('#open').onchange = e => { if (e.target.files[0]) openVpk(e.target.files[0]); e.target.value = ''; };
+    $('#clear').onclick = async () => {
+        const all = Object.keys(picked);
+        if (all.length && !confirm('Remove all songs from this page?')) return;
+        forget();
+        loading.delete('kept'); loading.delete('vpk');
+        all.forEach(take);
+        $('#opened').textContent = '';
+        changed(...all);
+        try { await store.clear(); } catch { /* keep() says it */ }
+    };
 
     /* ---------- where it starts and ends ---------- */
     function move(moment, end, to) {
@@ -562,7 +814,7 @@ function Pack(D) {
         if (playing && playing.moment === moment) stop();
         draw(moment);
         showVolume(moment);
-        changed();
+        changed(moment);
     }
     function draw(moment) {
         const { row, size, from, to, peaks } = picked[moment], canvas = $('canvas', row), g = canvas.getContext('2d'), colors = getComputedStyle(row), on = colors.getPropertyValue('--wave'), off = colors.getPropertyValue('--unused');
@@ -633,15 +885,18 @@ function Pack(D) {
             worker.postMessage({ ...job, lame }, job.song.ears.map(ear => ear.buffer));
         });
     }
+    // what the mp3s of a song depend on. A newer version of this page can make them in another way
+    const way = pack.md5([new TextEncoder().encode(code), lame]).join('');
+    const keyOf = (moment, s) => [moment, s.from, s.to, s.extra, JSON.stringify([D.moments[moment].files, D.audio]), way].join();
     let empty = null;                   // the silence for a moment without a song
 
     async function make(signal) {
         const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' })), songs = {}, workers = [], progress = $('#progress');
         const worker = () => { workers.push(new Worker(url)); return workers.at(-1); };
         // a second lane song without any other one is the lane song
-        const all = Object.keys(D.moments).filter(m => picked[m]).map(m => ({ s: picked[m], moment: m === 'ruder' && !lanes().length ? 'lane' : m }));
+        const all = Object.keys(D.moments).filter(m => picked[m]).map(m => ({ s: picked[m], own: m, moment: m === 'ruder' && !lanes().length ? 'lane' : m }));
         // a song that hasn't changed since the last build is still there
-        for (const j of all) j.key = [j.moment, j.s.from, j.s.to, j.s.extra].join();
+        for (const j of all) j.key = keyOf(j.moment, j.s);
         const jobs = all.filter(j => j.s.made?.key !== j.key), total = jobs.reduce((n, j) => n + D.moments[j.moment].files.length, 0);
         let count = 0;
         progress.value = 0; progress.hidden = !total;
@@ -652,7 +907,7 @@ function Pack(D) {
             await Promise.all(Array.from({ length: many }, async () => {
                 const mine = worker();
                 for (let job; job = jobs.shift();) {
-                    const { s, moment, key } = job;
+                    const { s, own, moment, key } = job;
                     try {
                         // only the part that's needed, plus a moment on both sides for a clean cut
                         const { from, to, extra } = s, a = Math.max(0, from - 400), b = Math.min(s.size, to + 400);
@@ -660,6 +915,7 @@ function Pack(D) {
                         signal.throwIfAborted();
                         const files = await work(mine, { song: { ears, from: from - a, to: to - a, extra }, files: D.moments[moment].files }, step, signal);
                         s.made = { key, song: { samples: to - from, files } };
+                        store.saveMade(own, s.id, s.made).catch(() => {});             // then it's made again next time
                     } catch (e) { throw new Error(`${s.file.name}: ${e.message}`); }
                 }
             }));
@@ -668,7 +924,7 @@ function Pack(D) {
             await new Promise(r => setTimeout(r, 30));                  // so the page doesn't look stuck
             signal.throwIfAborted();
             for (const { s, moment } of all) songs[moment] = s.made.song;
-            const silence = empty.slice(1), stay = !picked.farm || $('[data-moment=farm] .stay input').checked, file = check => new Blob(pack.mod(songs, silence, stay, check), { type: 'application/octet-stream' });
+            const silence = empty.slice(1), stay = !picked.farm || stayBox().checked, file = check => new Blob(pack.mod(songs, silence, stay, check), { type: 'application/octet-stream' });
             return { mod: file(false), check: Object.keys(songs).some(m => m !== 'hideout' && m !== 'pause') && (() => file(true)) };
         } finally {
             for (const w of workers) w.terminate();
@@ -679,7 +935,7 @@ function Pack(D) {
 
     function refresh() {
         const n = Object.keys(picked).length;
-        $('#status').textContent = loading.size ? 'Loading a song...' : build ? 'Building. This can take a minute or two. You can keep picking.' : note || (n ? `${n} ${n === 1 ? 'song' : 'songs'} picked` : 'No songs picked');
+        $('#status').textContent = loading.has('vpk') ? 'Opening your .vpk...' : loading.has('kept') ? 'Loading your songs...' : loading.size ? 'Loading a song...' : build ? 'Building. This can take a minute or two. You can keep picking.' : note || (n ? `${n} ${n === 1 ? 'song' : 'songs'} picked` : 'No songs picked');
     }
     async function start() {
         clearTimeout(timer);                // "Try again" can come first, and then there would be two builds at once
@@ -724,8 +980,9 @@ function Pack(D) {
                 moment === 'ruder' && !lanes().length ? 'Without a laning song, this one plays for the whole 8 minutes.' : `Without a laning song, this one starts at ${time(D.laneEnd)}.`;
         }
     }
-    // what was made before doesn't fit anymore
-    function changed() {
+    // What was made before doesn't fit anymore. moments: whose songs are different now
+    function changed(...moments) {
+        keep(...moments);
         unsaved = Object.keys(picked).length > 0;
         $('#save').hidden = $('#check').hidden = $('#again').hidden = $('#progress').hidden = true;
         check = null;
@@ -748,7 +1005,7 @@ function Pack(D) {
         a.click();
         setTimeout(() => URL.revokeObjectURL(url), 60000);
     };
-    addEventListener('beforeunload', e => { if (unsaved) e.preventDefault(); });
+    addEventListener('beforeunload', e => { if (unsaved && (writing || lost.size)) e.preventDefault(); });
 
     /* ---------- the list ---------- */
     // how many songs each menu has, so you see it while it's closed
@@ -771,9 +1028,9 @@ function Pack(D) {
         $('.play', row).onclick = () => playing && playing.moment === moment ? stop() : play(moment, picked[moment].from);
         $('.jump', row).onclick = () => play(moment, picked[moment].to - 4 * RATE);
         for (const end of ['from', 'to']) $(`input.${end}`, row).onchange = e => { const v = readClock(e.target.value); if (v === null) draw(moment); else move(moment, end, v); };
-        $('.vol input', row).oninput = e => { picked[moment].extra = +e.target.value; showVolume(moment); changed(); };
+        $('.vol input', row).oninput = e => { picked[moment].extra = +e.target.value; showVolume(moment); changed(moment); };
         $('.stay', row).hidden = moment !== 'farm';
-        $('.stay input', row).onchange = changed;
+        $('.stay input', row).onchange = () => changed(moment);
         // drag one of the two marks, or click anywhere to hear it from there
         wave.onpointerdown = e => {
             const s = picked[moment], box = wave.getBoundingClientRect(), at = x => Math.round(Math.max(0, Math.min(1, (x - box.left) / box.width)) * s.size), px = v => box.left + v / s.size * box.width;
@@ -814,8 +1071,9 @@ function Pack(D) {
 
     // a file dropped next to a row would replace the page
     addEventListener('dragover', e => e.preventDefault());
-    addEventListener('drop', e => e.preventDefault());
+    addEventListener('drop', e => { if (e.defaultPrevented) return; e.preventDefault(); const file = e.dataTransfer.files[0]; if (file && isVpk(file)) openVpk(file); });
     $('#made').textContent = new Date(`${D.made}T00:00`).toLocaleDateString(undefined, { dateStyle: 'long' });
+    restored = restore();
 })();
 
 </script>
